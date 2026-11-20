@@ -335,6 +335,7 @@ try {
 | `INVALID_OTP` | 400 | Bad or expired verification code |
 | `UNAUTHORIZED` | 401 | Missing or invalid credentials |
 | `NOT_FOUND` | 404 | Resource not found |
+| `CONFLICT` | 409 | E.g. another import is already in progress, or the folder already exists |
 | `TIMEOUT` | 408 | Request timed out |
 | `UNKNOWN` | — | Any other error |
 

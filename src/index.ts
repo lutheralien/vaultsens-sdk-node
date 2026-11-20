@@ -81,6 +81,95 @@ export type TransformOptions = {
   fit?: 'inside' | 'cover' | 'contain' | 'fill' | 'outside';
 };
 
+// ---- Imports (migrations from S3-compatible storage and Cloudinary) ----
+
+export type S3ImportSource = {
+  type: 's3';
+  bucket: string;
+  /** Only import keys starting with this prefix. */
+  prefix?: string;
+  /** AWS region, or 'auto' for Cloudflare R2. Defaults to us-east-1. */
+  region?: string;
+  /** Endpoint for non-AWS providers, e.g. https://<account>.r2.cloudflarestorage.com */
+  endpoint?: string;
+  pathStyle?: boolean;
+  /** Public/CDN base URL your app used for these files; added to the URL mapping. */
+  publicBaseUrl?: string;
+};
+
+export type CloudinaryImportSource = {
+  type: 'cloudinary';
+  cloudName: string;
+  resourceTypes?: Array<'image' | 'video' | 'raw'>;
+  prefix?: string;
+};
+
+export type S3ImportCredentials = { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
+export type CloudinaryImportCredentials = { apiKey: string; apiSecret: string };
+
+export type ImportOptions = {
+  /** Defaults to 'none' so originals are kept byte-for-byte. */
+  compression?: CompressionLevel;
+  /** Recreate the source folder structure. Defaults to true. */
+  preserveFolders?: boolean;
+  /** Import into this folder instead of the root. */
+  targetFolderId?: string | null;
+};
+
+export type CreateImportInput =
+  | { source: S3ImportSource; credentials: S3ImportCredentials; options?: ImportOptions }
+  | { source: CloudinaryImportSource; credentials: CloudinaryImportCredentials; options?: ImportOptions };
+
+export type ImportStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+export type ImportJob = {
+  id: string;
+  source: S3ImportSource | CloudinaryImportSource;
+  options: { compression: CompressionLevel; preserveFolders: boolean; targetFolderId?: string | null };
+  status: ImportStatus;
+  /** Why the import is paused or failed, e.g. { code: 'STORAGE_LIMIT', message: '...' }. */
+  reason?: { code: string; message: string } | null;
+  listingDone: boolean;
+  counters: { discovered: number; imported: number; failed: number; bytesImported: number };
+  createdByEmail?: string;
+  startedAt?: string | null;
+  pausedAt?: string | null;
+  finishedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ImportItemStatus = 'pending' | 'imported' | 'failed';
+
+export type ImportItem = {
+  id: string;
+  jobId: string;
+  sourceId: string;
+  filename: string;
+  folderPath: string;
+  size: number;
+  status: ImportItemStatus;
+  fileId?: string | null;
+  url?: string | null;
+  oldUrls: string[];
+  error?: { code: string; message: string } | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type ImportItemsPage = { items: ImportItem[]; total: number; page: number; limit: number };
+
+export type ImportMappingRow = { sourceId: string; oldUrls: string[]; newUrl: string; fileId: string };
+
+export type WaitForImportOptions = {
+  /** Poll interval. Defaults to 2000 ms. */
+  intervalMs?: number;
+  /** Give up after this long (throws a TIMEOUT error). Defaults to no limit. */
+  timeoutMs?: number;
+  /** Called after every poll. */
+  onProgress?: (job: ImportJob) => void;
+};
+
 /**
  * Error codes returned by the VaultSens API.
  *
@@ -102,6 +191,7 @@ export type TransformOptions = {
  * Generic
  *   UNAUTHORIZED – 401
  *   NOT_FOUND    – 404
+ *   CONFLICT     – 409  e.g. another import is already in progress, folder already exists
  *   TIMEOUT      – 408
  */
 export const VaultSensErrorCode = {
@@ -118,6 +208,7 @@ export const VaultSensErrorCode = {
   INVALID_OTP: 'INVALID_OTP',
   UNAUTHORIZED: 'UNAUTHORIZED',
   NOT_FOUND: 'NOT_FOUND',
+  CONFLICT: 'CONFLICT',
   TIMEOUT: 'TIMEOUT',
   UNKNOWN: 'UNKNOWN',
 } as const;
@@ -139,6 +230,7 @@ function resolveErrorCode(status: number, message: string): VaultSensErrorCode {
   if (status === 400 && m.includes('otp')) return VaultSensErrorCode.INVALID_OTP;
   if (status === 401) return VaultSensErrorCode.UNAUTHORIZED;
   if (status === 404) return VaultSensErrorCode.NOT_FOUND;
+  if (status === 409) return VaultSensErrorCode.CONFLICT;
   if (status === 408) return VaultSensErrorCode.TIMEOUT;
   return VaultSensErrorCode.UNKNOWN;
 }
@@ -303,6 +395,83 @@ export class VaultSensClient {
     return this.request<ApiSuccess<Metrics>>('/api/v1/metrics', {
       method: 'GET',
     });
+  }
+
+  // ---- Imports ----
+
+  /**
+   * Start importing files from an S3-compatible bucket or Cloudinary. The API tests the credentials first,
+   * so a wrong key or bucket fails here. Only one import per workspace can be active (409 CONFLICT otherwise).
+   */
+  async createImport(input: CreateImportInput): Promise<ApiSuccess<ImportJob>> {
+    return this.request<ApiSuccess<ImportJob>>('/api/v1/imports', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  }
+
+  async listImports(): Promise<ApiSuccess<ImportJob[]>> {
+    return this.request<ApiSuccess<ImportJob[]>>('/api/v1/imports', { method: 'GET' });
+  }
+
+  async getImport(importId: string): Promise<ApiSuccess<ImportJob>> {
+    return this.request<ApiSuccess<ImportJob>>(`/api/v1/imports/${encodeURIComponent(importId)}`, { method: 'GET' });
+  }
+
+  /** Cancel a queued, running or paused import. Its stored source credentials are deleted. */
+  async cancelImport(importId: string): Promise<ApiSuccess<ImportJob>> {
+    return this.request<ApiSuccess<ImportJob>>(`/api/v1/imports/${encodeURIComponent(importId)}/cancel`, { method: 'POST' });
+  }
+
+  /** Resume a paused import, for example after upgrading the plan whose limit paused it. */
+  async resumeImport(importId: string): Promise<ApiSuccess<ImportJob>> {
+    return this.request<ApiSuccess<ImportJob>>(`/api/v1/imports/${encodeURIComponent(importId)}/resume`, { method: 'POST' });
+  }
+
+  async listImportItems(
+    importId: string,
+    options: { status?: ImportItemStatus; page?: number; limit?: number } = {}
+  ): Promise<ApiSuccess<ImportItemsPage>> {
+    const q = new URLSearchParams();
+    if (options.status) q.set('status', options.status);
+    if (options.page) q.set('page', String(options.page));
+    if (options.limit) q.set('limit', String(options.limit));
+    const qs = q.toString();
+    return this.request<ApiSuccess<ImportItemsPage>>(
+      `/api/v1/imports/${encodeURIComponent(importId)}/items${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+  }
+
+  /** Old URL -> new URL for every imported file. Use it to update URLs stored in your database or code. */
+  async getImportMapping(importId: string): Promise<ApiSuccess<ImportMappingRow[]>> {
+    return this.request<ApiSuccess<ImportMappingRow[]>>(
+      `/api/v1/imports/${encodeURIComponent(importId)}/mapping?format=json`,
+      { method: 'GET' }
+    );
+  }
+
+  /** The same mapping as CSV text (source_id,old_url,new_url,file_id), one row per old URL. */
+  async getImportMappingCsv(importId: string): Promise<string> {
+    return this.request<string>(`/api/v1/imports/${encodeURIComponent(importId)}/mapping`, { method: 'GET' });
+  }
+
+  /** Poll until the import stops running: completed, failed, cancelled or paused. Returns the final job. */
+  async waitForImport(importId: string, options: WaitForImportOptions = {}): Promise<ImportJob> {
+    const intervalMs = options.intervalMs ?? 2000;
+    const started = Date.now();
+    while (true) {
+      const { data: job } = await this.getImport(importId);
+      options.onProgress?.(job);
+      if (job.status !== 'queued' && job.status !== 'running') {
+        return job;
+      }
+      if (options.timeoutMs !== undefined && Date.now() - started > options.timeoutMs) {
+        throw new VaultSensError(`Import ${importId} is still ${job.status} after ${options.timeoutMs} ms`, 408);
+      }
+      await this.sleep(intervalMs);
+    }
   }
 
   buildFileUrl(fileId: string, options: TransformOptions = {}) {

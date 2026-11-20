@@ -195,6 +195,72 @@ const { data } = await client.getMetrics();
 
 ---
 
+### Imports (migrate from S3 or Cloudinary)
+
+Copy existing files into VaultSens from any S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2,
+Supabase Storage, MinIO) or from Cloudinary. VaultSens does the copying in the background; your code only starts
+the import and reads the result.
+
+- The source credentials are tested before the import starts, so a wrong key or bucket fails immediately.
+- Files go through the same type checks and plan limits as uploads. Originals are kept (`compression: 'none'`).
+- The folder structure is recreated. Re-running an import skips files that were already imported and are unchanged.
+- Credentials are encrypted at rest and deleted when the import finishes, fails or is cancelled.
+- Use a read-only key for the source: VaultSens only lists and reads.
+
+```ts
+const { data: job } = await client.createImport({
+  source: { type: 's3', bucket: 'my-uploads', region: 'eu-west-1', prefix: 'images/' },
+  credentials: { accessKeyId: process.env.AWS_ACCESS_KEY_ID!, secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY! },
+});
+
+const done = await client.waitForImport(job.id, {
+  onProgress: (j) => console.log(`${j.counters.imported}/${j.counters.discovered} imported`),
+});
+
+if (done.status === 'paused') {
+  // A plan limit was reached, e.g. done.reason = { code: 'STORAGE_LIMIT', message: '...' }.
+  // Upgrade, then: await client.resumeImport(job.id);
+}
+
+// Files that could not be imported, with the reason for each
+const { data: failed } = await client.listImportItems(job.id, { status: 'failed' });
+
+// Old URL -> new URL, to update the URLs stored in your database
+const { data: mapping } = await client.getImportMapping(job.id);
+for (const row of mapping) {
+  for (const oldUrl of row.oldUrls) await db.query('UPDATE products SET image_url = $1 WHERE image_url = $2', [row.newUrl, oldUrl]);
+}
+```
+
+**Other sources**
+
+```ts
+// Cloudflare R2
+source: { type: 's3', bucket: 'assets', region: 'auto', endpoint: 'https://<account-id>.r2.cloudflarestorage.com' }
+// Backblaze B2
+source: { type: 's3', bucket: 'assets', region: 'us-west-004', endpoint: 'https://s3.us-west-004.backblazeb2.com' }
+// Supabase Storage (S3 access keys from Project Settings > Storage)
+source: { type: 's3', bucket: 'avatars', region: '<project-region>', endpoint: 'https://<project-ref>.supabase.co/storage/v1/s3' }
+// Cloudinary (public "upload" assets)
+{ source: { type: 'cloudinary', cloudName: 'my-cloud' }, credentials: { apiKey: '...', apiSecret: '...' } }
+```
+
+If your app served the files from a CDN or custom domain, pass it as `publicBaseUrl` (S3 sources) so those URLs
+are included in the mapping too.
+
+| Method | Description |
+|---|---|
+| `createImport(input)` | Start an import. One import per workspace can be active (`CONFLICT` otherwise) |
+| `getImport(id)` / `listImports()` | Status and counters: `discovered`, `imported`, `failed`, `bytesImported` |
+| `waitForImport(id, { intervalMs?, timeoutMs?, onProgress? })` | Poll until it is `completed`, `failed`, `cancelled` or `paused` |
+| `cancelImport(id)` / `resumeImport(id)` | Cancel (deletes the stored credentials) or resume a paused import |
+| `listImportItems(id, { status?, page?, limit? })` | Per-file results; `status: 'failed'` includes an error code and message |
+| `getImportMapping(id)` / `getImportMappingCsv(id)` | Old URL → new URL for every imported file |
+
+Requires the `imports.manage` workspace permission (API keys have it).
+
+---
+
 ### Utilities
 
 #### `fileFromBuffer(buffer, filename, type?)`

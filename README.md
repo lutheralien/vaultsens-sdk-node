@@ -85,6 +85,24 @@ const result = await client.uploadFile(blob, {
 | `mimeType` | `string?` | Explicit MIME type override. If omitted, the SDK uses the blob's type or infers from `filename` |
 | `compression` | `CompressionLevel?` | Server-side compression: `'none'` \| `'low'` \| `'medium'` \| `'high'`. Must be allowed by your plan |
 | `folderId` | `string?` | ID of the folder to place the file in. Omit for root |
+| `onProgress` | `(p) => void?` | Progress for large files: `{ uploadedBytes, totalBytes, percent }` |
+
+#### Large files
+
+Files over 45 MB (`CHUNKED_UPLOAD_THRESHOLD`) are uploaded in parts automatically, so files up to your
+plan's limit work (for example 200 MB on Business). Nothing changes in your code. Use `onProgress` to show progress:
+
+```ts
+const result = await client.uploadFile(bigVideo, {
+  filename: 'launch.mp4',
+  onProgress: ({ percent }) => console.log(`${percent}%`),
+});
+```
+
+Each part is retried like any request. If the upload fails, its parts are deleted on the server.
+For custom flows (e.g. resuming after your process restarts) the low-level calls are available:
+`startUpload({ filename, size, mimeType?, folderId?, compression? })`, `uploadPart(uploadId, partNumber, blob)`,
+`getUpload(uploadId)` (shows `receivedParts`), `completeUpload(uploadId)` and `abortUpload(uploadId)`.
 
 #### `uploadFiles(files, options?)`
 

@@ -71,7 +71,32 @@ export type UploadOptions = {
   filename?: string;
   mimeType?: string;
   folderId?: string;
+  /** Called as a large file uploads in parts (files above the chunked upload threshold). */
+  onProgress?: (progress: UploadProgress) => void;
 };
+
+export type UploadProgress = {
+  uploadedBytes: number;
+  totalBytes: number;
+  /** 0–100 */
+  percent: number;
+};
+
+/** A chunked upload in progress (see uploadLargeFile). */
+export type UploadSession = {
+  id: string;
+  filename: string;
+  size: number;
+  partSize: number;
+  totalParts: number;
+  receivedParts: number[];
+  status: 'open' | 'completing' | 'completed' | 'failed' | 'aborted';
+  fileId?: string | null;
+  expiresAt: string;
+};
+
+/** Files larger than this are uploaded in parts automatically (the single-request limit is 50 MB). */
+export const CHUNKED_UPLOAD_THRESHOLD = 45 * 1024 * 1024;
 
 export type TransformOptions = {
   width?: number;
@@ -195,7 +220,14 @@ export class VaultSensClient {
     };
   }
 
+  /**
+   * Upload one file. Files over CHUNKED_UPLOAD_THRESHOLD (45 MB) are sent in parts automatically,
+   * so files up to your plan's limit (e.g. 200 MB) work. Pass `onProgress` to follow large uploads.
+   */
   async uploadFile(file: Blob, options: UploadOptions = {}): Promise<ApiSuccess<FileRecord>> {
+    if (file.size > CHUNKED_UPLOAD_THRESHOLD) {
+      return this.uploadLargeFile(file, options);
+    }
     const form = new FormData();
     const name = options.filename || (file instanceof File ? file.name : '') || 'file';
     form.append('file', normalizeUploadBlob(file, name, options.mimeType), name);
@@ -213,6 +245,81 @@ export class VaultSensClient {
       method: 'POST',
       body: form,
     });
+  }
+
+  /**
+   * Upload a file in parts (any size up to your plan's limit). uploadFile calls this for large files.
+   * Each part is retried like any request; if the upload fails, its parts are deleted on the server.
+   */
+  async uploadLargeFile(file: Blob, options: UploadOptions = {}): Promise<ApiSuccess<FileRecord>> {
+    const filename = options.filename || (file instanceof File ? file.name : '') || 'file';
+    const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.')) : '';
+    // Same rule as single uploads: a custom name without an extension keeps the original one.
+    const finalName = options.name ? (options.name.includes('.') ? options.name : `${options.name}${ext}`) : filename;
+    const { data: session } = await this.startUpload({
+      filename: finalName,
+      size: file.size,
+      mimeType: resolveUploadMimeType(file, filename, options.mimeType),
+      folderId: options.folderId,
+      compression: options.compression,
+    });
+    try {
+      let uploadedBytes = 0;
+      for (let n = 1; n <= session.totalParts; n++) {
+        const part = file.slice((n - 1) * session.partSize, Math.min(n * session.partSize, file.size));
+        await this.uploadPart(session.id, n, part);
+        uploadedBytes += part.size;
+        options.onProgress?.({ uploadedBytes, totalBytes: file.size, percent: Math.round((uploadedBytes / file.size) * 100) });
+      }
+      return await this.completeUpload(session.id);
+    } catch (error) {
+      await this.abortUpload(session.id).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Low-level chunked upload: start a session. Most apps should use uploadFile/uploadLargeFile. */
+  async startUpload(input: {
+    filename: string;
+    size: number;
+    mimeType?: string;
+    folderId?: string;
+    compression?: CompressionLevel;
+  }): Promise<ApiSuccess<UploadSession>> {
+    return this.request<ApiSuccess<UploadSession>>('/api/v1/uploads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+  }
+
+  /** Send part `partNumber` (1-based). Every part is `partSize` bytes except the last. Re-sending replaces it. */
+  async uploadPart(uploadId: string, partNumber: number, data: Blob): Promise<ApiSuccess<{ partNumber: number; receivedParts: number; totalParts: number }>> {
+    return this.request(
+      `/api/v1/uploads/${encodeURIComponent(uploadId)}/parts/${partNumber}`,
+      { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: data },
+      // A 16 MB part needs longer than a normal request on a slow connection.
+      Math.max(this.timeoutMs, 120000)
+    );
+  }
+
+  /** Status of a chunked upload, including which parts arrived (to resume after an interruption). */
+  async getUpload(uploadId: string): Promise<ApiSuccess<UploadSession>> {
+    return this.request<ApiSuccess<UploadSession>>(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'GET' });
+  }
+
+  /** Join the parts and store the file. Safe to retry; returns the same file record as uploadFile. */
+  async completeUpload(uploadId: string): Promise<ApiSuccess<FileRecord>> {
+    return this.request<ApiSuccess<FileRecord>>(
+      `/api/v1/uploads/${encodeURIComponent(uploadId)}/complete`,
+      { method: 'POST' },
+      Math.max(this.timeoutMs, 120000)
+    );
+  }
+
+  /** Cancel a chunked upload and delete its parts. */
+  async abortUpload(uploadId: string): Promise<ApiSuccess<null>> {
+    return this.request<ApiSuccess<null>>(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' });
   }
 
   async uploadFiles(
@@ -315,7 +422,7 @@ export class VaultSensClient {
     return url.toString();
   }
 
-  private async request<T>(path: string, init: RequestInit): Promise<T> {
+  private async request<T>(path: string, init: RequestInit, timeoutMs: number = this.timeoutMs): Promise<T> {
     if (!this.apiKey || !this.apiSecret) {
       throw new VaultSensError('API key and secret are required', 401);
     }
@@ -327,7 +434,7 @@ export class VaultSensClient {
     let attempt = 0;
     while (true) {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
           ...init,
@@ -352,6 +459,11 @@ export class VaultSensClient {
 
         return payload as T;
       } catch (error: any) {
+        // An error response from the API was already handled above (retried if retryable); don't treat it
+        // as a network failure and send the request again.
+        if (error instanceof VaultSensError) {
+          throw error;
+        }
         if (error?.name === 'AbortError') {
           if (this.shouldRetry(0, attempt)) {
             attempt += 1;

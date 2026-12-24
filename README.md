@@ -295,3 +295,6 @@ try {
 ## License
 
 MIT
+# Private media
+
+Uploads are public by default. Pass `{ visibility: 'private' }` to `uploadFile`, `uploadFiles`, or `startUpload` to make them private from creation. Use `setFileVisibility(fileId, 'private')` to change an existing file, then `createPlaybackGrant(fileId, 900)` on your trusted server to obtain a temporary browser playback URL. For HLS, upload all assets privately, call `createMediaPackage(entrypoint, files)`, then `createMediaPackagePlaybackGrant(packageId, 900)`. The SDK also provides `setMediaPackageVisibility` and `deleteMediaPackage`. See the VaultSens API private media guide for the complete workflow. Never expose SDK API credentials in a browser.

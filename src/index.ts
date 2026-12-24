@@ -16,7 +16,8 @@ export type FileRecord = {
   cloudId?: string;
   filename: string;
   originalFilename?: string;
-  url: string;
+  url: string | null;
+  visibility?: 'public' | 'private';
   size: number;
   mimeType: string;
   width?: number;
@@ -71,6 +72,7 @@ export type UploadOptions = {
   filename?: string;
   mimeType?: string;
   folderId?: string;
+  visibility?: 'public' | 'private';
   /** Called as a large file uploads in parts (files above the chunked upload threshold). */
   onProgress?: (progress: UploadProgress) => void;
 };
@@ -240,6 +242,7 @@ export class VaultSensClient {
     if (options.folderId) {
       form.append('folderId', options.folderId);
     }
+    if (options.visibility) form.append('visibility', options.visibility);
 
     return this.request<ApiSuccess<FileRecord>>('/api/v1/files/upload', {
       method: 'POST',
@@ -262,6 +265,7 @@ export class VaultSensClient {
       mimeType: resolveUploadMimeType(file, filename, options.mimeType),
       folderId: options.folderId,
       compression: options.compression,
+      visibility: options.visibility,
     });
     try {
       let uploadedBytes = 0;
@@ -285,6 +289,7 @@ export class VaultSensClient {
     mimeType?: string;
     folderId?: string;
     compression?: CompressionLevel;
+    visibility?: 'public' | 'private';
   }): Promise<ApiSuccess<UploadSession>> {
     return this.request<ApiSuccess<UploadSession>>('/api/v1/uploads', {
       method: 'POST',
@@ -340,6 +345,7 @@ export class VaultSensClient {
     if (options.folderId) {
       form.append('folderId', options.folderId);
     }
+    if (options.visibility) form.append('visibility', options.visibility);
 
     return this.request<ApiSuccess<FileRecord[]>>('/api/v1/files/upload', {
       method: 'POST',
@@ -380,6 +386,38 @@ export class VaultSensClient {
   async getFileMetadata(fileId: string): Promise<ApiSuccess<FileRecord>> {
     return this.request<ApiSuccess<FileRecord>>(`/api/v1/files/metadata/${fileId}`, {
       method: 'GET',
+    });
+  }
+
+  async setFileVisibility(fileId: string, visibility: 'public' | 'private'): Promise<ApiSuccess<FileRecord>> {
+    return this.request(`/api/v1/files/${encodeURIComponent(fileId)}/visibility`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ visibility }),
+    });
+  }
+
+  /** Call on a trusted server only. Never expose an API key or secret to a browser. */
+  async createPlaybackGrant(fileId: string, expiresInSeconds = 900): Promise<ApiSuccess<{ url: string; expiresAt: string }>> {
+    return this.request(`/api/v1/files/${encodeURIComponent(fileId)}/playback-grants`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expiresInSeconds }),
+    });
+  }
+
+  async createMediaPackage(entrypoint: string, files: Array<{ path: string; fileId: string }>): Promise<ApiSuccess<{ id: string; entrypoint: string; visibility: string }>> {
+    return this.request('/api/v1/media/packages', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ entrypoint, files }),
+    });
+  }
+
+  async setMediaPackageVisibility(packageId: string, visibility: 'public' | 'private'): Promise<ApiSuccess<{ id: string; visibility: string }>> {
+    return this.request(`/api/v1/media/packages/${encodeURIComponent(packageId)}/visibility`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ visibility }),
+    });
+  }
+
+  /** Call on a trusted server only. The URL is scoped to this package. */
+  async createMediaPackagePlaybackGrant(packageId: string, expiresInSeconds = 900): Promise<ApiSuccess<{ url: string; expiresAt: string }>> {
+    return this.request(`/api/v1/media/packages/${encodeURIComponent(packageId)}/playback-grants`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expiresInSeconds }),
     });
   }
 

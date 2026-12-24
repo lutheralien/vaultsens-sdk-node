@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   publish:
+    if: ${{ !startsWith(github.event.head_commit.message, 'chore: bump version') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,14 +21,6 @@ jobs:
         with:
           node-version: 20
           registry-url: "https://registry.npmjs.org"
-
-      - name: Skip if version bump commit
-        run: |
-          MSG=$(git log -1 --pretty=%B)
-          if echo "$MSG" | grep -q "chore: bump version"; then
-            echo "Version bump commit detected, skipping."
-            exit 0
-          fi
 
       - name: Install deps
         run: yarn install --frozen-lockfile

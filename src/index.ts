@@ -414,6 +414,10 @@ export class VaultSensClient {
     });
   }
 
+  async deleteMediaPackage(packageId: string): Promise<ApiSuccess<{ id: string }>> {
+    return this.request<ApiSuccess<{ id: string }>>(`/api/v1/media/packages/${packageId}`, { method: 'DELETE' });
+  }
+
   /** Call on a trusted server only. The URL is scoped to this package. */
   async createMediaPackagePlaybackGrant(packageId: string, expiresInSeconds = 900): Promise<ApiSuccess<{ url: string; expiresAt: string }>> {
     return this.request(`/api/v1/media/packages/${encodeURIComponent(packageId)}/playback-grants`, {

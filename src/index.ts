@@ -94,7 +94,18 @@ export type UploadSession = {
   receivedParts: number[];
   status: 'open' | 'completing' | 'completed' | 'failed' | 'aborted';
   fileId?: string | null;
+  /** Why the last attempt to complete failed or was interrupted. */
+  error?: { status: number; message: string } | null;
+  /** The stored file, once status is "completed" (returned by getUpload). */
+  file?: FileRecord;
   expiresAt: string;
+};
+
+export type CompleteUploadOptions = {
+  /** How often to check a large upload that is being finished in the background. Default 3000 ms. */
+  pollIntervalMs?: number;
+  /** Give up waiting after this long. Default 6 hours. */
+  timeoutMs?: number;
 };
 
 /** Files larger than this are uploaded in parts automatically (the single-request limit is 50 MB). */
@@ -313,13 +324,66 @@ export class VaultSensClient {
     return this.request<ApiSuccess<UploadSession>>(`/api/v1/uploads/${encodeURIComponent(uploadId)}`, { method: 'GET' });
   }
 
-  /** Join the parts and store the file. Safe to retry; returns the same file record as uploadFile. */
-  async completeUpload(uploadId: string): Promise<ApiSuccess<FileRecord>> {
-    return this.request<ApiSuccess<FileRecord>>(
-      `/api/v1/uploads/${encodeURIComponent(uploadId)}/complete`,
-      { method: 'POST' },
-      Math.max(this.timeoutMs, 120000)
-    );
+  /**
+   * Join the parts and store the file. Safe to retry; returns the same file record as uploadFile.
+   * Large files are finished in the background: the API answers 202 and this method waits, checking the
+   * upload every few seconds, until the file is ready (or the upload fails).
+   */
+  async completeUpload(uploadId: string, options: CompleteUploadOptions = {}): Promise<ApiSuccess<FileRecord>> {
+    const pollIntervalMs = options.pollIntervalMs ?? 3000;
+    const deadline = Date.now() + (options.timeoutMs ?? 6 * 3600 * 1000);
+    const path = `/api/v1/uploads/${encodeURIComponent(uploadId)}`;
+
+    // Returns the file, or null if the server is still working on it.
+    const callComplete = async (): Promise<ApiSuccess<FileRecord> | null> => {
+      try {
+        const result = await this.request<ApiSuccess<FileRecord | UploadSession>>(
+          `${path}/complete`,
+          { method: 'POST' },
+          Math.max(this.timeoutMs, 120000)
+        );
+        const data = result.data as UploadSession;
+        if (data && data.status === 'completing' && 'totalParts' in data) return null; // 202
+        return result as ApiSuccess<FileRecord>;
+      } catch (error) {
+        // A proxy timeout or dropped connection: the server may still be finishing the file.
+        if (error instanceof VaultSensError && [0, 408, 502, 503, 504, 524].includes(error.status)) return null;
+        throw error;
+      }
+    };
+
+    let resumes = 0;
+    let done = await callComplete();
+    while (!done) {
+      if (Date.now() > deadline) throw new VaultSensError('Timed out waiting for the upload to finish', 408);
+      await this.sleep(pollIntervalMs);
+      let session: UploadSession;
+      try {
+        session = (await this.getUpload(uploadId)).data;
+      } catch (error) {
+        if (error instanceof VaultSensError && (error.status === 0 || error.status >= 500 || error.status === 408)) continue;
+        throw error;
+      }
+      if (session.status === 'completed' && session.file) {
+        return { status: 200, message: 'File uploaded successfully', data: session.file };
+      }
+      if (session.status === 'completed') {
+        done = await callComplete(); // older API: ask for the file again
+        continue;
+      }
+      if (session.status === 'failed' || session.status === 'aborted') {
+        throw new VaultSensError(session.error?.message || `Upload ${session.status}`, session.error?.status || 410, session);
+      }
+      if (session.status === 'open') {
+        // Completing was interrupted (e.g. a server restart) or parts are missing.
+        if (session.error?.status === 400 || resumes >= 5) {
+          throw new VaultSensError(session.error?.message || 'The upload could not be completed', session.error?.status || 500, session);
+        }
+        resumes += 1;
+        done = await callComplete(); // resumes where it stopped
+      }
+    }
+    return done;
   }
 
   /** Cancel a chunked upload and delete its parts. */

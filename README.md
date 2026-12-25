@@ -104,6 +104,10 @@ For custom flows (e.g. resuming after your process restarts) the low-level calls
 `startUpload({ filename, size, mimeType?, folderId?, compression? })`, `uploadPart(uploadId, partNumber, blob)`,
 `getUpload(uploadId)` (shows `receivedParts`), `completeUpload(uploadId)` and `abortUpload(uploadId)`.
 
+Very large files are joined and stored in the background: the API answers `202` to the complete call, and
+`completeUpload` (and `uploadFile`/`uploadLargeFile`) wait for the file, checking every 3 seconds, so you still
+get the file record back. Tune it with `completeUpload(uploadId, { pollIntervalMs, timeoutMs })`.
+
 #### `uploadFiles(files, options?)`
 
 Upload multiple files in one request. Accepts the same options as `uploadFile`.
